@@ -1,0 +1,8 @@
+__pycache__/
+*.log
+*.tgz
+known_hosts*
+ledger.json
+config.toml
+runs.csv
+.env*

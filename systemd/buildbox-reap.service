@@ -1,0 +1,7 @@
+[Unit]
+Description=Delete build servers whose lease, age or daily cap is over
+
+[Service]
+Type=oneshot
+TimeoutStartSec=120
+ExecStart=/usr/bin/python3 %h/server-rent/scripts/buildbox.py reap

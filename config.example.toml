@@ -1,0 +1,48 @@
+# Copy to ~/.config/buildbox/config.toml (outside every worktree: agents must not be able to edit it).
+# The limits (2 servers, 16 cores, 32 GB, 10 minutes idle, 6 hours, 12 hours a day, 70 % load and
+# 3 runs a server, a second server only for a wait over 10 minutes) are not here on purpose: they
+# are constants at the top of scripts/buildbox.py.
+
+# File with one line `SERVERSPACE_API_KEY=...` (mode 600). This is the default:
+# key_file = "~/.config/buildbox/provider.env"
+
+# Private key that opens build servers and nothing else. Its public half is registered at the
+# provider under ssh_key_name.
+ssh_key = "~/.ssh/id_buildbox"
+ssh_key_name = "rent-buildbox"
+
+# Provider location. The default, ds1, is in Moscow; box/setup.sh uses an Ubuntu mirror near it.
+location = "ds1"
+
+# Price of one server hour, for the daily cost line. Put your own: about 35 RUB was measured once
+# for 16 cores and 64 GB (docs/measurements.md).
+rub_per_hour = 35.0
+
+# The provider bills in KZT. `stats` also shows what really left the account (the reaper notes
+# the balance every 5 minutes) and converts it at this rate: KZT per 1 RUB. Put the current one.
+kzt_per_rub = 5.6
+
+# No order below this balance, KZT (the provider refused this size below about 32 000 KZT).
+min_balance = 33000
+
+# Name of the field of a listed server (GET /servers) that holds its creation time, ISO 8601 UTC.
+# A server is taken as ours only when this time fits our order, so a wrong name here means that
+# no order is ever accepted (you get an alert, the server is not touched).
+created_field = "created"
+
+# Browser cache sent to a new server for Playwright tests. It must hold Linux browsers: a cache
+# made on macOS is useless on the server.
+playwright_cache = "~/.cache/ms-playwright"
+
+# The daemon serves the worktrees named in these files, each {"path": "/path/of/a/worktree"}.
+# Keep them where agents cannot write.
+jobs_glob = "~/.config/buildbox/worktrees/*.json"
+
+# Which repository may run which check. The key is the main repository; its worktrees inherit it.
+[repos."/path/to/my-app"]
+project = "my-app"
+checks = ["frontend-full"]
+
+[repos."/path/to/my-api"]
+project = "my-api"
+checks = ["backend-full"]

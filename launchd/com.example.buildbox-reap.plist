@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Deletes build servers whose lease, age or daily cap is over; every 5 minutes (as buildbox-reap.timer).
+     __HOME__ and __REPO__ are replaced on install (SKILL.md): launchd expands neither ~ nor $HOME.
+     python3 comes from PATH: the system python3 of macOS is too old (tomllib needs 3.11).
+     run-capped.py stops a run that lasts over 120 s (as TimeoutStartSec=120 of the systemd service):
+     ExitTimeOut below only limits the shutdown after SIGTERM, not the run itself. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.buildbox-reap</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>python3</string>
+    <string>__REPO__/scripts/run-capped.py</string>
+    <string>120</string>
+    <string>python3</string>
+    <string>__REPO__/scripts/buildbox.py</string>
+    <string>reap</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ExitTimeOut</key>
+  <integer>120</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.local/state/buildbox/reap.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.local/state/buildbox/reap.log</string>
+</dict>
+</plist>

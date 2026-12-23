@@ -1,0 +1,12 @@
+{
+  "parts": 10,
+  "first_slot": 11,
+  "pre_steps": [
+    {"name": "npm ci", "command": "npm ci --no-audit --no-fund"},
+    {"name": "lint", "command": "npm run lint"},
+    {"name": "typecheck", "command": "NODE_OPTIONS=--max-old-space-size=6144 npm run typecheck"}
+  ],
+  "prepare_command": "npx prisma migrate deploy && npx prisma db seed",
+  "build_command": "bash /opt/buildbox/build.sh",
+  "speed_tests": []
+}

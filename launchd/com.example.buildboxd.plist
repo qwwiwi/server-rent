@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Build server daemon: runs check requests that jobs write into their worktree (as buildboxd.service).
+     Stopping it ends its runs; servers are deleted by the reaper job, which needs nothing from this one.
+     __HOME__ and __REPO__ are replaced on install (SKILL.md): launchd expands neither ~ nor $HOME.
+     python3 comes from PATH: the system python3 of macOS is too old (tomllib needs 3.11). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.buildboxd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>python3</string>
+    <string>__REPO__/scripts/buildbox.py</string>
+    <string>daemon</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart only after a failure, like Restart=on-failure; a clean exit stays stopped. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.local/state/buildbox/daemon.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.local/state/buildbox/daemon.log</string>
+</dict>
+</plist>

@@ -1,0 +1,13 @@
+[Unit]
+Description=Build server daemon: runs check requests that jobs write into their worktree
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/server-rent/scripts/buildbox.py daemon
+Restart=on-failure
+RestartSec=5
+# Stopping the daemon ends its runs (the jobs get no answer and run locally). Servers are
+# deleted by buildbox-reap.timer, which needs nothing from this service.
+
+[Install]
+WantedBy=default.target
