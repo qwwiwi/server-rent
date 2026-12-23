@@ -144,4 +144,12 @@
 - `hooks/` – напоминание для Claude Code перед полной проверкой.
 - `scripts/job-node-modules.sh` – отдельная утилита: быстрая копия `node_modules` для новой рабочей папки.
 
+## Связанные репозитории
+
+- [agent-jobs](https://github.com/qwwiwi/agent-jobs) – фоновые задачи агента, они и просят проверку на арендованном сервере.
+- [background-agents](https://github.com/qwwiwi/background-agents) – фоновые сторожа: память сервера, чаты, созвоны.
+- [autonomous-claude-md](https://github.com/qwwiwi/autonomous-claude-md) – шаблон инструкций и хуки для автономного агента.
+- [agentic-crm-telegram](https://github.com/qwwiwi/agentic-crm-telegram) – агентская CRM в Telegram.
+- [dashi-plugin-claude-code](https://github.com/qwwiwi/dashi-plugin-claude-code) – Claude Code в Telegram.
+
 Лицензия – [MIT](LICENSE).
