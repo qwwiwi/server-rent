@@ -10,7 +10,10 @@ import subprocess
 import sys
 import threading
 import time
+import unittest
+from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 from helpers import ROOT, Harness, git
 
@@ -200,3 +203,156 @@ class DaemonTest(Harness):
         done = self.run_client("frontend-full; echo hi")
         self.assertEqual(done.returncode, 2)
         self.assertFalse((self.repo / ".buildbox" / "req").exists())
+
+    def serve_while(self, work: Callable[[], subprocess.CompletedProcess[str]]) -> subprocess.CompletedProcess[str]:
+        """Let the daemon tick while `work` runs."""
+        self.reaper_alive()
+        stop = threading.Event()
+
+        def serve() -> None:
+            while not stop.is_set():
+                self.daemon.tick()
+                time.sleep(0.05)
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            return work()
+        finally:
+            stop.set()
+            thread.join()
+
+    def hold_the_run(self) -> threading.Event:
+        """The run does not end before the returned event is set."""
+        gate, original = threading.Event(), buildbox.execute_run
+
+        def held(*args: object, **kwargs: object) -> buildbox.RunResult:
+            gate.wait(60)
+            return original(*args, **kwargs)
+
+        self.enterContext(patch.object(buildbox, "execute_run", held))
+        self.addCleanup(gate.set)
+        return gate
+
+    def test_a_limited_wait_ends_with_76_and_the_same_command_goes_on(self) -> None:
+        """A command of an agent may last ten minutes, a check longer: ask, get 76, ask again."""
+        gate = self.hold_the_run()
+        self.box_answers(exit_code=3, stdout="two tests failed\n")
+        first = self.serve_while(lambda: self.run_client("frontend-full", "--wait", "1.5"))
+        self.assertEqual(first.returncode, 76, first.stderr)
+        self.assertIn("same command again", first.stderr)
+        gate.set()
+        second = self.serve_while(lambda: self.run_client("frontend-full", "--wait", "30"))
+        self.assertEqual(second.returncode, 3, second.stderr)
+        self.assertIn("two tests failed", second.stdout)
+        self.assertEqual(len(list((self.repo / ".buildbox" / "res").iterdir())), 1, "one request, one run")
+        third = self.serve_while(lambda: self.run_client("frontend-full", "--wait", "30"))
+        self.assertEqual(third.returncode, 3, third.stderr)
+        self.assertEqual(len(list((self.repo / ".buildbox" / "res").iterdir())), 2, "an answer is given once")
+
+    def test_a_killed_client_loses_nothing(self) -> None:
+        """The tool that runs the command may kill it: the next call joins the run in flight."""
+        gate = self.hold_the_run()
+
+        def killed() -> None:
+            client = subprocess.Popen([sys.executable, str(CLIENT), "frontend-full"], cwd=self.repo,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 20
+            while not self.daemon.threads and time.monotonic() < deadline:
+                time.sleep(0.05)
+            client.kill()
+            client.wait()
+
+        self.serve_while(killed)
+        gate.set()
+        done = self.serve_while(lambda: self.run_client("frontend-full"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(list((self.repo / ".buildbox" / "res").iterdir())), 1)
+
+    def test_a_new_commit_or_other_changes_do_not_join_an_older_run(self) -> None:
+        first = remote_check.ask(self.repo, "frontend-full", False, self.commit)
+        self.assertEqual(remote_check.ask(self.repo, "frontend-full", False, self.commit).id, first.id)
+        self.assertNotEqual(remote_check.ask(self.repo, "frontend-full", False, "0" * 40).id, first.id)
+        (self.repo / "package.json").write_text('{"a": 1}\n')
+        dirty = remote_check.ask(self.repo, "frontend-full", True, self.commit)
+        self.assertEqual(remote_check.ask(self.repo, "frontend-full", True, self.commit).id, dirty.id)
+        (self.repo / "package.json").write_text('{"a": 2}\n')
+        self.assertNotEqual(remote_check.ask(self.repo, "frontend-full", True, self.commit).id, dirty.id)
+
+    def test_a_diff_tool_of_the_user_does_not_hide_other_changes(self) -> None:
+        """An external diff or a text filter that always prints the same must not make two different
+        changes look like one."""
+        (self.repo / ".gitattributes").write_text("*.json diff=blind\n")
+        git(self.repo, "config", "diff.blind.textconv", "echo same #")
+        for setting in ("", "true"):
+            with self.subTest(external=setting), patch.dict(os.environ, {"GIT_EXTERNAL_DIFF": setting} if setting else {}):
+                (self.repo / "package.json").write_text('{"a": 1}\n')
+                first = remote_check.ask(self.repo, "frontend-full", True, self.commit)
+                self.assertEqual(remote_check.ask(self.repo, "frontend-full", True, self.commit).id, first.id)
+                (self.repo / "package.json").write_text('{"a": 2}\n')
+                self.assertNotEqual(remote_check.ask(self.repo, "frontend-full", True, self.commit).id, first.id)
+
+    def test_changes_git_cannot_tell_join_no_run(self) -> None:
+        """git fails: whether these are the changes of the earlier run is unknown, so ask anew."""
+        def failing(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess([], 128, b"", b"fatal")
+
+        def missing(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            raise subprocess.TimeoutExpired("git", 60)
+
+        for broken in (failing, missing):
+            with self.subTest(broken=broken.__name__), patch.object(remote_check.subprocess, "run", broken):
+                ids = {remote_check.ask(self.repo, "frontend-full", True, self.commit).id for _ in range(3)}
+                self.assertEqual(len(ids), 3)
+                same = {remote_check.ask(self.repo, "frontend-full", False, self.commit).id for _ in range(2)}
+                self.assertEqual(len(same), 1, "a clean run does not depend on the changes")
+
+    def test_the_client_cuts_a_line_that_fills_the_terminal(self) -> None:
+        """One line of a log can be 40 MB; the full text stays in the file."""
+        self.box_answers(exit_code=1, stdout="short line\n" + "x" * 300_000 + "\nlast line\n")
+        done = self.serve_while(lambda: self.run_client("frontend-full", "--status-timeout", "20"))
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertLess(max(len(line) for line in done.stdout.splitlines()), 3000)
+        self.assertIn("short line\n", done.stdout)
+        self.assertIn("last line\n", done.stdout)
+        self.assertRegex(done.stdout, r"x \[line cut, 300000 characters\]\n")
+        log_file, = (self.repo / ".buildbox" / "res").glob("*/log.txt")
+        self.assertIn("x" * 300_000, log_file.read_text())
+
+    def test_a_second_check_does_not_lose_the_answer_of_the_first(self) -> None:
+        """One run per worktree at a time: the second is refused, the first is still joined."""
+        gate = self.hold_the_run()
+        self.box_answers(exit_code=3)
+        self.serve_while(lambda: self.run_client("frontend-full", "--wait", "1.5"))
+        other = self.serve_while(lambda: self.run_client("backend-full", "--wait", "20"))
+        self.assertEqual(other.returncode, 75, other.stderr)
+        gate.set()
+        done = self.serve_while(lambda: self.run_client("frontend-full", "--wait", "30"))
+        self.assertEqual(done.returncode, 3, done.stderr)
+
+    def test_a_limited_wait_without_a_daemon_is_75_not_76(self) -> None:
+        done = self.run_client("frontend-full", "--wait", "10", "--status-timeout", "0.5")
+        self.assertEqual(done.returncode, 75, done.stderr)
+        self.assertEqual(list((self.repo / ".buildbox" / "pending").iterdir()), [])
+
+    def test_the_client_touches_files_only(self) -> None:
+        """No network and no ssh: it imports nothing of the kind and starts git only."""
+        names = {name for name in subprocess.run(
+            [sys.executable, "-X", "importtime", str(CLIENT), "--help"], capture_output=True, text=True,
+        ).stderr.replace("|", " ").split()}
+        self.assertEqual(names & {"socket", "_socket", "ssl", "http.client", "urllib.request"}, set())
+        stubs = self.tmp / "stubs"
+        stubs.mkdir()
+        for name in ("ssh", "curl", "git"):
+            (stubs / name).write_text(f'#!/bin/sh\necho "{name} $1" >> {self.tmp}/started\nexec /usr/bin/{name} "$@"\n')
+            (stubs / name).chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{stubs}:/usr/bin:/bin"}):
+            self.run_client("frontend-full", "--status-timeout", "0.1")
+        self.assertEqual({line.split()[0] for line in (self.tmp / "started").read_text().splitlines()}, {"git"})
+
+    @unittest.skipUnless(Path("/usr/bin/python3").exists(), "no system python3")
+    def test_the_client_runs_under_the_system_python(self) -> None:
+        """A job may find the old python3 of macOS first on its PATH."""
+        done = subprocess.run(["/usr/bin/python3", str(CLIENT), "frontend-full", "--status-timeout", "0.1"],
+                              cwd=self.repo, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 75, done.stderr)

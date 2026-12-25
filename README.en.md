@@ -33,15 +33,15 @@ About 35 RUB per hour for 16 cores and 64 GB at the time of measuring. The tool 
 
 ## Start
 
-You need Linux or macOS, Python 3.11+, git, ssh and a [Serverspace](https://serverspace.kz) account. Run `bash scripts/check.sh` (it orders nothing), then follow «Install» in [SKILL.md](SKILL.md).
+You need Linux or macOS, Python 3.11+, git, ssh and a [Serverspace](https://serverspace.kz) account. Run `bash scripts/check.sh` (it orders nothing), then follow «Install» in [SKILL.md](SKILL.md); on macOS [docs/install-mac.md](docs/install-mac.md) (in Russian).
 
 ## Limitations
 
-- Node.js projects with vitest or Playwright. `backend-full` is an example for Prisma, PostgreSQL, Redis, vitest and Next.js; edit `box/backend-full.json`.
+- Node.js projects with vitest or Playwright, Python projects with uv and pytest (`python-full`: Python 3.13, a PostgreSQL 16 per run). `backend-full` is an example for Prisma, PostgreSQL, Redis, vitest and Next.js; edit `box/backend-full.json`.
 - One provider, Serverspace. There is no ready adapter for others: rewrite the class `Provider` and `order_body` in `scripts/buildbox.py`.
 - Only the reaper on your host deletes servers. If the host is off, the server keeps costing money.
 - The server runs unreviewed code and can reach the internet. Never run anything that comes back from it.
-- Server setup is written for location `ds1` (Moscow). Playwright browsers are copied from your host and must be Linux builds.
+- Server setup is written for location `ds1` (Moscow). Playwright browsers are copied from your host and must be Linux builds; on macOS `scripts/linux_browsers.py` downloads them.
 - Reports and alerts are in Russian.
 
 [MIT](LICENSE)

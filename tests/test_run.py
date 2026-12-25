@@ -237,6 +237,37 @@ class RunTest(Harness):
         self.assertEqual(result.exit_code, buildbox.EXIT_UNAVAILABLE)
         self.assertIn("tree", result.reason)
 
+    def test_eight_bit_controls_and_direction_overrides_are_stripped(self) -> None:
+        """U+009B starts an escape sequence in some terminals, U+202E turns the text after it
+        around. Neither gets into a log, nor do the bytes that would form them once cleaned."""
+        def kept(data: bytes) -> str:
+            out = io.BytesIO()
+            buildbox.copy_log(io.BytesIO(data), out)
+            return out.getvalue().decode()
+
+        every = "".join(map(chr, [*range(0x80, 0xA0), *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200E, 0x200F, 0x61C]))
+        self.assertEqual(kept(f"a{every}b\n".encode()), "ab\n")
+        self.assertEqual(kept("\x9b31mred\x9b0m \x9d0;title\x9cplain\n".encode()), "red plain\n")
+        self.assertEqual(kept("проверка – «да» \u00a0 é 漢字 🙂\n".encode()), "проверка – «да» \u00a0 é 漢字 🙂\n")
+        for data in (b"a\x9b31m\n", b"a\xc2\x00\x9b31m\n", b"a\xc2\x1b[0m\x9b31m\n", b"a" * 65535 + b"\xc2\x9b31m\n"):
+            text = kept(data)
+            self.assertEqual([c for c in text if "\x7f" <= c < "\xa0"], [], data[-12:])
+
+    def test_a_line_of_unfinished_sequences_is_cleaned_in_no_time(self) -> None:
+        """The box may send anything; 40 MB of this must not keep the host busy for hours."""
+        for start in ("\x9d", "\x9b", "\x1b]", "\x1b["):
+            began = time.monotonic()
+            buildbox.copy_log(io.BytesIO((start * 100_000).encode() + b"\n"), io.BytesIO())
+            self.assertLess(time.monotonic() - began, 2, ascii(start))
+
+    def test_a_long_line_keeps_its_letters(self) -> None:
+        """Lines are read in pieces; a letter on the border of two is not lost."""
+        for shift in range(2):
+            line = "x" * shift + "ж" * 100_000 + "\n"
+            out = io.BytesIO()
+            buildbox.copy_log(io.BytesIO(line.encode()), out)
+            self.assertEqual(out.getvalue().decode(), line)
+
     def test_log_is_capped(self) -> None:
         """A flood from the box cannot fill the disk."""
         out = io.BytesIO()

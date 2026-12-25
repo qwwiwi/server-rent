@@ -12,7 +12,7 @@ set -euo pipefail
 run=${1:-} check=${2:-} limit=${3:-} payload=${4:-}
 [[ $run =~ ^[0-9]{6}-[0-9]{6}-[0-9a-f]{6}$ ]] || { echo "run.sh: bad run id"; exit 64; }
 case $check in
-  frontend-full|backend-full) ;;
+  frontend-full|backend-full|python-full) ;;
   *) echo "run.sh: unknown check"; exit 64 ;;
 esac
 [[ $limit =~ ^[0-9]{1,5}$ ]] || { echo "run.sh: bad timeout"; exit 64; }
@@ -41,7 +41,7 @@ useradd --user-group --no-create-home --home-dir "$R/home" --shell /bin/bash "$u
 uid=$(id -u "$user")
 install -d -m 750 -o root -g "$user" "$R"
 install -d -m 700 -o root -g root "$R/logs"
-install -d -m 700 -o "$user" -g "$user" "$R/home" "$R/tmp" "$R/report" # report: run-record.cjs
+install -d -m 700 -o "$user" -g "$user" "$R/home" "$R/tmp" "$R/report" # report: run-record.cjs, pyrecord/
 tar -xf "/work/in/$run.tar" -C "$R" --no-same-owner
 chown -R "$user:$user" "$D"
 chmod 700 "$D"

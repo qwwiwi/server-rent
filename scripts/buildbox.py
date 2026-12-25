@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import codecs
 import contextlib
 import csv
 import fcntl
+import fnmatch
 import glob
 import hashlib
 import hmac
@@ -62,7 +64,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Set
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -82,7 +84,7 @@ DAILY_CAP_SECONDS = 12 * 3600  # per server slot and UTC day
 
 # --- Other fixed values -------------------------------------------------------------------
 API = "https://api.serverspace.kz/api/v1"
-NAME_PREFIX = "rent-build-"
+NAME_PREFIX = "rent-build-"  # default of name_prefix in the config
 LOCATION = "ds1"
 ORDER_LEASE_SECONDS = 30 * 60  # an order must become a ready server within this time
 ORDER_SEARCH_SECONDS = 10 * 60  # how long an unanswered order is looked for by name
@@ -149,7 +151,7 @@ class Check:
 
 
 # Memory and usual durations are estimates (docs/measurements.md: frontend 5 GB; the backend
-# suite with a build and three more suites stayed within 14 GB). Compare with mem_peak_mb of
+# suite with a build and three more suites stayed within 14 GB; python-full was never measured). Compare with mem_peak_mb of
 # the run log. backend-full is one per server: its parts use fixed database slots
 # (box/check-backend-full.sh), a second run would wait for them inside its own timeout.
 CHECKS: dict[str, Check] = {
@@ -157,6 +159,9 @@ CHECKS: dict[str, Check] = {
                            usual_seconds=17 * 60),
     "backend-full": Check("backend-full", cores=8, timeout_seconds=60 * 60, parts=10, mem_mb=12 * 1024,
                           usual_seconds=20 * 60, one_per_server=True),
+    # Every run starts a database of its own (box/python_full.py), so two fit on one server.
+    "python-full": Check("python-full", cores=8, timeout_seconds=60 * 60, mem_mb=8 * 1024,
+                         usual_seconds=15 * 60),
 }
 
 
@@ -171,6 +176,19 @@ class RepoRule:
 
     project: str
     checks: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class JobRoot:
+    """A folder whose subfolders of one shape are worktrees of jobs (see job_root).
+
+    Attributes:
+        root: Resolved path; nothing below it is trusted to be what it seems.
+        steps: Names of the way down, `*` matches within one name.
+    """
+
+    root: Path
+    steps: tuple[str, ...]
 
 
 @dataclass
@@ -192,9 +210,13 @@ class Config:
         kzt_per_rub: Rate for the money taken from the provider's account (billed in KZT).
         min_balance: No order below this project balance.
         location: Provider location.
+        name_prefix: Start of the name of every server this host orders.
+        neighbour_prefixes: Prefixes of other hosts on the same provider account; servers named so
+            are nobody's surprise: not counted, not reported (unless we ordered them, see is_ours).
         created_field: Name of the field of a listed server that holds its creation time.
         poll_seconds: Pause between looks at the ledger or the provider.
         jobs_glob: Files that hold {"path": "/path/of/a/worktree"}; the daemon serves those worktrees.
+        job_roots: Folders whose worktrees the daemon serves without a file each.
         now: Clock.
         sleep: Pause function.
     """
@@ -213,9 +235,12 @@ class Config:
     kzt_per_rub: float = 5.6
     min_balance: float = 33_000.0
     location: str = LOCATION
+    name_prefix: str = NAME_PREFIX
+    neighbour_prefixes: tuple[str, ...] = ()
     created_field: str = "created"
     poll_seconds: float = 5.0
     jobs_glob: str = str(Path.home() / ".config" / "buildbox" / "worktrees" / "*.json")
+    job_roots: tuple[JobRoot, ...] = ()
     now: Callable[[], float] = time.time
     sleep: Callable[[float], None] = time.sleep
 
@@ -229,23 +254,124 @@ def canonical_repo(path: str | Path) -> str:
     return str(Path(path).expanduser().resolve())
 
 
+def job_root(path: str, pattern: str) -> JobRoot:
+    """Check and build one entry of job_roots.
+
+    Raises:
+        ValueError: The path is not absolute or is `/`, or the pattern is not plain names with `*`.
+    """
+    root = Path(path).expanduser()
+    if not root.is_absolute() or root.resolve() == Path("/"):
+        raise ValueError(f"job_roots: path must be an absolute folder, not {path!r}")
+    steps = tuple(pattern.split("/"))
+    if any(not re.fullmatch(r"[A-Za-z0-9._*-]+", step) or step in (".", "..") or "**" in step for step in steps):
+        raise ValueError(f"job_roots: pattern must be names with `*` between slashes, like jobs/*/work, not {pattern!r}")
+    return JobRoot(root.resolve(), steps)
+
+
+_PREFIX = re.compile(r"[a-z][a-z0-9-]{0,29}-")
+
+
+def is_ours(cfg: Config, name: str, ordered: Set[str]) -> bool:
+    """Whether a listed server is one of this host. The only place where this is decided.
+
+    What this host ordered (`ordered`, see ordered_names) is ours whatever the name begins with:
+    the prefix in the config may have changed since. Any other name goes by its prefix. One prefix
+    may be the start of another (`rent-build-` and `rent-build-2-`): the longest prefix of the
+    config that fits owns the name.
+    """
+    if name in ordered:
+        return True
+    fits = [prefix for prefix in (cfg.name_prefix, *cfg.neighbour_prefixes) if name.startswith(prefix)]
+    return bool(fits) and max(fits, key=len) == cfg.name_prefix
+
+
+def is_neighbour(cfg: Config, name: str, ordered: Set[str]) -> bool:
+    """Whether another host of the same account rents under this name."""
+    return name.startswith(cfg.neighbour_prefixes) and not is_ours(cfg, name, ordered)
+
+
+_PATH_KEYS = ("state_dir", "key_file", "stamp_key_file", "ssh_key", "box_dir", "playwright_cache")
+_TEXT_KEYS = ("api_url", "ssh_key_name", "location", "jobs_glob", "created_field")
+_NUMBER_KEYS = ("rub_per_hour", "kzt_per_rub", "min_balance")
+_TOP, _JOB_ROOT, _REPO = "the top level (above the first [table])", "[[job_roots]]", '[repos."/path/to/repository"]'
+# Every key of the config file by the place it belongs to.
+_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
+    _TOP: (*_PATH_KEYS, *_TEXT_KEYS, *_NUMBER_KEYS, "name_prefix", "neighbour_prefixes", "job_roots", "repos"),
+    _JOB_ROOT: ("path", "pattern"),
+    _REPO: ("project", "checks"),
+}
+
+
+def _refuse_strange_keys(keys: Iterable[str], place: str, shown: str = "") -> None:
+    """A key nobody reads is an error: in TOML a line below a [table] silently belongs to it.
+
+    Args:
+        keys: The keys found.
+        place: Where they were found, a key of _CONFIG_KEYS.
+        shown: That place as the file has it.
+
+    Raises:
+        ValueError: One of them is unknown or belongs elsewhere.
+    """
+    for key in keys:
+        if key in _CONFIG_KEYS[place]:
+            continue
+        home = next((other for other, known in _CONFIG_KEYS.items() if key in known), None)
+        hint = f"it belongs in {home}" if home else f"unknown; the keys here are {', '.join(_CONFIG_KEYS[place])}"
+        raise ValueError(f"config: `{key}` in {shown or place}: {hint}")
+
+
+def _check_config_keys(data: dict[str, Any]) -> None:
+    """Look at the keys of every level of the config file.
+
+    Raises:
+        ValueError: A key is unknown or misplaced, or a table has another shape.
+    """
+    _refuse_strange_keys(data, _TOP)
+    roots, repos = data.get("job_roots", []), data.get("repos", {})
+    if not isinstance(roots, list) or not all(isinstance(entry, dict) for entry in roots):
+        raise ValueError(f"config: `job_roots` must be written as {_JOB_ROOT}")
+    for entry in roots:
+        _refuse_strange_keys(entry, _JOB_ROOT)
+    if not isinstance(repos, dict):
+        raise ValueError(f"config: `repos` must be written as {_REPO}")
+    for repo, rule in repos.items():
+        if not isinstance(rule, dict):
+            raise ValueError(f"config: `{repo}` in [repos]: a repository must be written as {_REPO}")
+        _refuse_strange_keys(rule, _REPO, f'[repos."{repo}"]')
+
+
 def load_config(path: Path) -> Config:
-    """Read the TOML config file; a missing file gives the defaults (no repository allowed)."""
+    """Read the TOML config file; a missing file gives the defaults (no repository allowed).
+
+    Raises:
+        ValueError: The file is not TOML, a key is unknown or misplaced, or a value is not allowed.
+    """
     cfg = Config()
     if not path.exists():
         return cfg
     data = tomllib.loads(path.read_text())
-    for name in ("state_dir", "key_file", "stamp_key_file", "ssh_key", "box_dir", "playwright_cache"):
+    _check_config_keys(data)
+    for name in _PATH_KEYS:
         if name in data:
             setattr(cfg, name, Path(str(data[name])).expanduser())
-    for name in ("api_url", "ssh_key_name", "location", "jobs_glob", "created_field"):
+    for name in _TEXT_KEYS:
         if name in data:
             setattr(cfg, name, str(data[name]))
-    for name in ("rub_per_hour", "kzt_per_rub", "min_balance"):
+    for name in _NUMBER_KEYS:
         if name in data:
             setattr(cfg, name, float(data[name]))
     if not cfg.kzt_per_rub > 0:
         raise ValueError("kzt_per_rub must be above 0")
+    cfg.name_prefix = str(data.get("name_prefix", cfg.name_prefix))
+    cfg.neighbour_prefixes = tuple(str(prefix) for prefix in data.get("neighbour_prefixes", ()))
+    for prefix in (cfg.name_prefix, *cfg.neighbour_prefixes):
+        if not _PREFIX.fullmatch(prefix):
+            raise ValueError("a name prefix is 2-31 small letters, digits and dashes and ends with a dash")
+    if cfg.name_prefix in cfg.neighbour_prefixes:
+        raise ValueError("name_prefix is also listed in neighbour_prefixes")
+    cfg.job_roots = tuple(job_root(str(entry["path"]), str(entry["pattern"])) for entry in data.get("job_roots", ()))
     for repo, rule in data.get("repos", {}).items():
         cfg.repos[canonical_repo(repo)] = RepoRule(project=str(rule["project"]), checks=tuple(str(c) for c in rule["checks"]))
     return cfg
@@ -329,14 +455,21 @@ class LimitError(Exception):
     """An order would break the limit of servers."""
 
 
+class LedgerMissing(ValueError):
+    """The ledger file is gone while the journal still holds open orders."""
+
+
 class Unavailable(Exception):
     """No server can take the run now; the caller falls back to a local run (exit 75)."""
 
 
 def read_ledger(cfg: Config) -> Ledger:
-    """Read the ledger file without taking the lock. A broken file raises: never guess."""
+    """Read the ledger file without taking the lock. A broken file raises: never guess. So does a
+    missing one while the journal has open orders: taken for empty, it would forget paid servers."""
     path = cfg.state_dir / "ledger.json"
     if not path.exists():
+        if open_orders(cfg):
+            raise LedgerMissing("ledger.json is missing, and orders.jsonl has open orders")
         return Ledger()
     data = json.loads(path.read_text())
     if "v" not in data and "servers" not in data:
@@ -411,6 +544,25 @@ def read_journal(cfg: Config) -> list[dict[str, Any]]:
         if isinstance(record, dict) and isinstance(record.get("name"), str) and isinstance(record.get("event"), str):
             records.append(record)
     return records
+
+
+def open_orders(cfg: Config) -> dict[str, dict[str, Any]]:
+    """Orders of the journal that were sent and not closed: name -> ts, slot and provider id (or None)."""
+    orders: dict[str, dict[str, Any]] = {}
+    for record in read_journal(cfg):
+        name, event = record["name"], record["event"]
+        if event == "post":
+            orders[name] = {"ts": record.get("ts"), "slot": record.get("slot"), "id": None}
+        elif event == "id" and name in orders and isinstance(record.get("id"), str):
+            orders[name]["id"] = record["id"]
+        elif event == "closed":
+            orders.pop(name, None)
+    return orders
+
+
+def ordered_names(cfg: Config, ledger: Ledger) -> set[str]:
+    """Names of the servers this host ordered and has not closed: the ledger and the journal."""
+    return {*ledger.servers, *open_orders(cfg)}
 
 
 def close_entry(cfg: Config, ledger: Ledger, name: str) -> None:
@@ -630,7 +782,7 @@ def admit(ledger: Ledger, check: Check, now: float, waited: float, box_hash: str
     return Decision("order", reason=why)
 
 
-def new_intent(ledger: Ledger, now: float) -> Server:
+def new_intent(ledger: Ledger, now: float, prefix: str = NAME_PREFIX) -> Server:
     """Write down a server that is about to be ordered. The hard limit of servers is here.
 
     Raises:
@@ -640,7 +792,7 @@ def new_intent(ledger: Ledger, now: float) -> Server:
     slot = next((s for s in range(1, MAX_SERVERS + 1) if s not in used and not cap_reached(ledger, s, now)), None)
     if len(used) >= MAX_SERVERS or slot is None:
         raise LimitError(f"at most {MAX_SERVERS} servers")
-    name = f"{NAME_PREFIX}{int(now)}-{secrets.token_hex(2)}"
+    name = f"{prefix}{int(now)}-{secrets.token_hex(2)}"
     ledger.servers[name] = Server(name=name, slot=slot, state=ORDERING, created=now,
                                   lease_until=now + ORDER_LEASE_SECONDS)
     return ledger.servers[name]
@@ -878,7 +1030,12 @@ def _balance_lock(cfg: Config) -> Iterator[None]:
 
 def _append_balance(cfg: Config, balance: float, listed: list[dict[str, Any]]) -> None:
     """Append a sample {ts, balance, servers}; the caller holds the balance lock."""
-    servers = sum(1 for server in listed if server["name"].startswith(NAME_PREFIX))
+    try:
+        ledger = read_ledger(cfg)
+    except _LEDGER_ERRORS:
+        ledger = Ledger()  # the journal still names our orders
+    ordered = ordered_names(cfg, ledger)
+    servers = sum(1 for server in listed if is_ours(cfg, server["name"], ordered))
     with (cfg.state_dir / "balance.jsonl").open("a+b") as out:
         if out.tell():
             out.seek(-1, os.SEEK_END)
@@ -944,7 +1101,8 @@ def reap(cfg: Config) -> int:
     """One tick of the watcher: delete what is due, confirm deletions, report strangers.
 
     Without a listing it decides nothing. A known server's disappearance is checked by id.
-    A ledger that cannot be read is set aside and rebuilt from the journal.
+    A ledger that cannot be read is set aside and rebuilt from the journal; so is a missing one
+    when the journal has open orders.
 
     Returns:
         Number of failures (0 when the tick went through).
@@ -968,7 +1126,7 @@ def reap(cfg: Config) -> int:
         _alert_without_ledger(cfg, f"ledger-broken:{int(cfg.now() // 86400)}",
                               "Журнал серверов (ledger.json) повреждён, и восстановить его не удалось: "
                               "смотритель не может удалять серверы. Проверьте панель поставщика и удалите "
-                              "серверы rent-build-* вручную, затем почините или удалите файл журнала.")
+                              f"серверы {cfg.name_prefix}* вручную, затем почините или удалите файл журнала.")
         return 1
     (cfg.state_dir / "reaper.last").write_text(f"{int(cfg.now())}\n")
     sample_balance(cfg, provider, listed)
@@ -985,10 +1143,10 @@ def _alert_without_ledger(cfg: Config, key: str, text: str) -> None:
 
 
 def rebuild_ledger(cfg: Config) -> None:
-    """Replace an unreadable ledger by one rebuilt from the journal of orders.
+    """Replace an unreadable or missing ledger by one rebuilt from the journal of orders.
 
     Open orders with a recorded id get a short cleanup lease (LEGACY). Orders without one
-    stay unresolved (LOST). The broken file is kept beside the new one. Cost history is lost.
+    stay unresolved (LOST). A broken file is kept beside the new one. Cost history is lost.
     """
     with _state_lock(cfg):
         path = cfg.state_dir / "ledger.json"
@@ -998,25 +1156,19 @@ def rebuild_ledger(cfg: Config) -> None:
         except _LEDGER_ERRORS:
             pass
         now = cfg.now()
-        path.replace(cfg.state_dir / f"ledger.broken-{int(now)}.json")
-        orders: dict[str, dict[str, Any]] = {}
-        for record in read_journal(cfg):
-            name, event = record["name"], record["event"]
-            if event == "post":
-                orders[name] = {"ts": record.get("ts"), "slot": record.get("slot"), "id": None}
-            elif event == "id" and name in orders and isinstance(record.get("id"), str):
-                orders[name]["id"] = record["id"]
-            elif event == "closed":
-                orders.pop(name, None)
+        missing = not path.exists()
+        if not missing:
+            path.replace(cfg.state_dir / f"ledger.broken-{int(now)}.json")
         ledger = Ledger()
-        for name, order in orders.items():
+        for name, order in open_orders(cfg).items():
             sent = float(order["ts"]) if isinstance(order["ts"], (int, float)) else now
             slot = order["slot"] if order["slot"] in range(1, MAX_SERVERS + 1) else 1
             ledger.servers[name] = Server(
                 name=name, slot=slot, state=LEGACY if order["id"] else LOST, created=sent,
                 lease_until=now + REBUILT_LEASE_SECONDS, server_id=order["id"], posted=sent)
         alert(cfg, ledger, f"ledger-rebuilt:{int(now)}",
-              "Журнал серверов (ledger.json) был повреждён. Я отложил его в сторону и восстановил записи "
+              ("Журнал серверов (ledger.json) пропал. Я восстановил записи " if missing else
+               "Журнал серверов (ledger.json) был повреждён. Я отложил его в сторону и восстановил записи ") +
               f"по журналу заказов: серверов и заказов – {len(ledger.servers)}. "
               "Серверы с записанным номером новых прогонов не получают и удаляются через "
               f"{REBUILT_LEASE_SECONDS // 60} минут. "
@@ -1092,11 +1244,14 @@ def _reap_listed(cfg: Config, provider: Provider, listed: list[dict[str, Any]]) 
                 alert(cfg, ledger, f"delete-stuck:{name}:{int(stuck // 3600)}",
                       f"Сервер {name} (id {present['id']}) не удаляется уже {int(stuck // 60)} мин. "
                       "Я повторяю удаление и пробую его выключить; если он всё ещё в панели, удалите вручную.")
+        ordered = ordered_names(cfg, ledger)
         for server_info in listed:
             name, server_id = server_info["name"], server_info["id"]
             if (name, server_id) in live:
                 continue
-            if name.startswith(NAME_PREFIX):
+            if is_neighbour(cfg, name, ordered):
+                continue
+            if is_ours(cfg, name, ordered):
                 created = server_info["created"]
                 age = f"{int(max(0, now - created) // 60)} мин" if created is not None else "неизвестен"
                 alert(cfg, ledger, f"untracked:{server_id or name}",
@@ -1277,13 +1432,20 @@ def repo_root(path: Path) -> Path:
 
 # --- SSH ----------------------------------------------------------------------------------
 
-_ESCAPES = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b.?")
-_CONTROL = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
+# An escape sequence starts with ESC and a letter, or with one character of U+0080-U+009F.
+# Each body stops at the next start: a line made of starts must not take quadratic time.
+_ESCAPES = re.compile("(?:\x1b\\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\\\|\x9c)|(?:\x1b\\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b.?")
+# Control characters but tab and newline, and the marks that change the direction of text.
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
-def clean_log(data: bytes) -> bytes:
-    """Strip terminal escape sequences and control bytes from box output."""
-    return _CONTROL.sub(b"", _ESCAPES.sub(b"", data))
+def clean_log(text: str) -> str:
+    """Strip terminal escape sequences, control characters and direction marks from box output.
+
+    It takes decoded text: cleaned as bytes, what is left could join into a character that was
+    just removed.
+    """
+    return _CONTROL.sub("", _ESCAPES.sub("", text))
 
 
 def copy_log(source: BinaryIO, out: BinaryIO, cap: int = LOG_CAP_BYTES, reply: list[bytes] | None = None) -> int:
@@ -1296,6 +1458,7 @@ def copy_log(source: BinaryIO, out: BinaryIO, cap: int = LOG_CAP_BYTES, reply: l
     """
     kept = 0
     at_line_start = True
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")  # a long line comes in pieces
     while chunk := source.readline(65536):
         if reply is not None:
             # The root reply is the final raw line, even when the displayed log was capped.
@@ -1305,7 +1468,7 @@ def copy_log(source: BinaryIO, out: BinaryIO, cap: int = LOG_CAP_BYTES, reply: l
             at_line_start = chunk.endswith(b"\n")
         if kept >= cap:
             continue
-        data = clean_log(chunk)[: cap - kept]
+        data = clean_log(decoder.decode(chunk)).encode()[: cap - kept]
         out.write(data)
         kept += len(data)
         if kept >= cap:
@@ -1354,8 +1517,34 @@ def ssh(cfg: Config, server: Server, command: str, stdin: Path | None = None, lo
     return 124 if timed_out.is_set() else code
 
 
+_MACH_O = frozenset(bytes.fromhex(magic) for magic in ("cffaedfe", "cefaedfe", "cafebabe"))
+
+
 class BoxError(Exception):
     """A step on a server failed."""
+
+
+def browser_cache_problem(cache: Path | None) -> str:
+    """Why a browser cache is of no use on a build server, or "".
+
+    The servers are Linux on x86-64. The cache Playwright fills by itself on macOS holds browsers
+    of macOS; scripts/linux_browsers.py makes one for the servers.
+    """
+    if cache is None or not cache.is_dir():
+        return f"no browser cache: {cache}"
+    browsers = [folder for folder in sorted(cache.iterdir()) if re.fullmatch(r"[a-z].*-\d+", folder.name)]
+    if not browsers:
+        return f"the browser cache holds no browser: {cache}"
+    for browser in browsers:
+        for path in browser.rglob("*"):
+            if path.is_symlink() or not path.is_file() or not path.stat().st_mode & 0o111:
+                continue
+            with path.open("rb") as source:
+                start = source.read(20)
+            # ELF names its machine (62: x86-64); the rest are the magic numbers of Mach-O.
+            if (start[:4] == b"\x7fELF" and start[18:20] != b"\x3e\x00") or start[:4] in _MACH_O:
+                return f"{browser.name} of the browser cache is not a build for Linux x86-64: {path}"
+    return ""
 
 
 def provision(cfg: Config, server: Server) -> str:
@@ -1380,7 +1569,7 @@ def provision(cfg: Config, server: Server) -> str:
         cfg.sleep(cfg.poll_seconds)
     with tempfile.TemporaryDirectory(dir=cfg.state_dir) as tmp:
         snapshot = Path(tmp) / "box"
-        shutil.copytree(cfg.box_dir, snapshot, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(cfg.box_dir, snapshot, symlinks=True, ignore=shutil.ignore_patterns(*NOT_PAYLOAD))
         digest = dir_hash(snapshot)
         box_tar = Path(tmp) / "box.tar"
         with tarfile.open(box_tar, "w") as tar:
@@ -1390,18 +1579,22 @@ def provision(cfg: Config, server: Server) -> str:
             ("rm -rf /opt/buildbox && mkdir -p /opt/buildbox && tar -xf - -C /opt/buildbox --no-same-owner "
              "&& chown -R root:root /opt/buildbox && chmod -R go-w /opt/buildbox "
              f"&& echo {digest} > /opt/buildbox.payload && chmod 644 /opt/buildbox.payload", box_tar),
-            ("bash /opt/buildbox/setup.sh && bash /opt/buildbox/setup-be.sh", None),
+            ("bash /opt/buildbox/setup.sh && bash /opt/buildbox/setup-be.sh && bash /opt/buildbox/setup-py.sh", None),
         ]
-        if cfg.playwright_cache and cfg.playwright_cache.is_dir():
-            cache_tar = Path(tmp) / "browsers.tar"
-            with tarfile.open(cache_tar, "w") as tar:
-                tar.add(cfg.playwright_cache, arcname="ms-playwright")
+        problem = browser_cache_problem(cfg.playwright_cache)
+        if cfg.playwright_cache and not problem:
+            cache_tar = Path(tmp) / "browsers.tar.gz"
+            # Half the size for a few seconds: the host may sit behind a slow line. The hidden files of
+            # the cache are Playwright's notes on this host (`.links` names folders of the user).
+            with tarfile.open(cache_tar, "w:gz", compresslevel=1) as tar:
+                tar.add(cfg.playwright_cache, arcname="ms-playwright",
+                        filter=lambda entry: None if entry.name.startswith("ms-playwright/.") else entry)
             # One read-only copy for every run (as-build.sh points PLAYWRIGHT_BROWSERS_PATH at it).
-            steps.append(("rm -rf /opt/ms-playwright && tar -xf - -C /opt --no-same-owner "
+            steps.append(("rm -rf /opt/ms-playwright && tar -xzf - -C /opt --no-same-owner "
                           "&& chown -R root:root /opt/ms-playwright && chmod -R a+rX,go-w /opt/ms-playwright",
                           cache_tar))
         else:
-            log.warning("no browser cache to send: %s", cfg.playwright_cache)
+            log.warning("no browsers sent, tests that need one will fail: %s", problem)
         for command, stdin in steps:
             code = ssh(cfg, server, command, stdin=stdin, log_to=setup_log, timeout=PROVISION_TIMEOUT_SECONDS)
             if code != 0:
@@ -1624,7 +1817,8 @@ def order_server(cfg: Config, name: str, reason: str = "") -> None:
         raise fail("our ssh key is not registered at the provider", None)
     ledger = read_ledger(cfg)
     ours = {s.name for s in existing(ledger)} - {name}
-    ours |= {s["name"] for s in listed if s["name"].startswith(NAME_PREFIX)}
+    ordered = ordered_names(cfg, ledger)
+    ours |= {s["name"] for s in listed if is_ours(cfg, s["name"], ordered)}
     if len(ours) >= MAX_SERVERS:
         raise fail(f"{len(ours)} build servers already exist in the project", None)
 
@@ -1736,7 +1930,7 @@ def acquire(cfg: Config, check: Check, run_id: str) -> Server:
                 return server
             if decision.action == "order" and not silent:
                 try:
-                    intent = new_intent(ledger, now)
+                    intent = new_intent(ledger, now, cfg.name_prefix)
                 except LimitError as error:
                     raise Unavailable(str(error)) from None
         if silent:
@@ -1961,7 +2155,7 @@ def _run(cfg: Config, repo: Path, commit: str, check_name: str, dirty: bool, res
         _interrupted(result, 125, "check completion record missing or invalid")
         return
     if code == EXIT_NOT_CONFIGURED:
-        raise Unavailable("the check is not configured on the server (see box/backend-full.json)")
+        raise Unavailable("the check is not configured on the server (see box/backend-full.json, box/setup-py.sh and the log)")
     if not dirty and tree is None:
         raise Unavailable("the server reported another tree than the one sent")
     result.completion = (result.run_id, full, code)
@@ -2001,6 +2195,9 @@ def stamp_key(cfg: Config) -> bytes:
     return key.encode()
 
 
+NOT_PAYLOAD = ("__pycache__", ".DS_Store")  # left in box/ by python and by the Finder of macOS
+
+
 def box_paths(folder: Path) -> list[Path]:
     """List paths inside a box payload and reject symlinks."""
     paths = sorted(folder.rglob("*"))
@@ -2014,7 +2211,7 @@ def dir_hash(folder: Path) -> str:
     """Hash of every file of a folder (names and content)."""
     digest = hashlib.sha256()
     for path in box_paths(folder):
-        if path.is_file() and "__pycache__" not in path.parts:
+        if path.is_file() and not set(NOT_PAYLOAD) & set(path.parts):
             digest.update(path.relative_to(folder).as_posix().encode() + b"\0")
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
@@ -2599,15 +2796,20 @@ class Spool:
 
     Jobs can write anything below their worktree, so every path step is opened with
     O_NOFOLLOW relative to the directory above it; a planted link ends the operation.
+    With a root (job_roots) the steps start there: the folders above the worktree are the jobs' too.
     """
 
-    def __init__(self, worktree: Path) -> None:
+    def __init__(self, worktree: Path, root: Path | None = None) -> None:
         self.worktree = worktree
+        self.start = root or worktree
+        self.steps = worktree.relative_to(self.start).parts
 
     @contextlib.contextmanager
     def _dir(self, *names: str, create: bool = False) -> Iterator[int]:
-        fds = [os.open(self.worktree, _OPEN_DIR)]
+        fds = [os.open(self.start, _OPEN_DIR)]
         try:
+            for step in self.steps:
+                fds.append(os.open(step, _OPEN_DIR, dir_fd=fds[-1]))
             for name in names:
                 if create:
                     with contextlib.suppress(FileExistsError):
@@ -2686,6 +2888,62 @@ class Spool:
         return found
 
 
+def job_worktrees(place: JobRoot) -> list[Path]:
+    """Folders of the pattern below a root that hold a `.buildbox` folder; links are passed by."""
+    def real_folder(path: Path) -> bool:
+        try:
+            return stat.S_ISDIR(path.lstat().st_mode)
+        except OSError:
+            return False
+
+    folders = [place.root]
+    for step in place.steps:
+        if "*" not in step:
+            folders = [folder / step for folder in folders if real_folder(folder / step)]
+            continue
+        found: list[Path] = []
+        for folder in folders:
+            with contextlib.suppress(OSError), os.scandir(folder) as entries:
+                found += [folder / entry.name for entry in entries
+                          if fnmatch.fnmatchcase(entry.name, step) and entry.name.startswith(".") <= step.startswith(".")
+                          and entry.is_dir(follow_symlinks=False)]
+        folders = found
+    return sorted(folder for folder in folders if real_folder(folder / ".buildbox"))
+
+
+def _read_link_file(path: Path) -> str:
+    """First line of a small regular file that git keeps a path in; a link is not opened."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as source:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        return os.fsdecode(source.read(4096)).split("\n")[0]
+
+
+def worktree_owner(worktree: Path) -> str:
+    """Main repository of a linked worktree, proven by both links `git worktree add` leaves.
+
+    The `.git` file of the worktree names an entry `<repository>/worktrees/<name>`, and that entry
+    names the worktree. Git itself is content with the first link, and with a planted `commondir`
+    it takes a foreign clone for a worktree. Files only: git is not run in a folder nobody vouched for.
+
+    Raises:
+        Unavailable: The folder is not such a worktree (a clone, a copy, a planted link).
+    """
+    refusal = Unavailable("the folder is not a worktree made by `git worktree add`")
+    try:
+        link = _read_link_file(worktree / ".git")
+        entry = Path(os.path.realpath(worktree / link.removeprefix("gitdir: ")))  # where git would go
+        common = entry.parent.parent
+        if (not link.startswith("gitdir: ") or entry.parent.name != "worktrees"
+                or (entry / _read_link_file(entry / "gitdir")).resolve() != worktree.resolve() / ".git"
+                or (entry / _read_link_file(entry / "commondir")).resolve() != common):
+            raise refusal
+    except (OSError, ValueError, RuntimeError):
+        raise refusal from None
+    return str((common.parent if common.name == ".git" else common).resolve())
+
+
 def parse_request(raw: bytes) -> tuple[str, bool, str] | None:
     """A request is `{"v":1,"check":NAME,"dirty":BOOL,"commit":SHA}` and nothing else.
 
@@ -2711,7 +2969,7 @@ class Daemon:
     """Takes requests from job worktrees and runs them through execute_run.
 
     Which worktree a request means is decided by where the file lies (the files
-    of jobs_glob), never by its content. The commit is resolved here, on the host.
+    of jobs_glob, the folders of job_roots), never by its content. The commit is resolved here, on the host.
     """
 
     def __init__(self, cfg: Config) -> None:
@@ -2735,6 +2993,22 @@ class Daemon:
             del self.known[file]
         return sorted({path for path in self.known.values() if path is not None and path.is_absolute()})
 
+    def spools(self) -> list[Spool]:
+        """The spools to look at: worktrees named one by one, then those below the job roots."""
+        named = self.worktrees()
+        found = {path: place.root for place in self.cfg.job_roots for path in job_worktrees(place)}
+        return [Spool(path) for path in named] + [Spool(path, root) for path, root in found.items() if path not in named]
+
+    def _vouch(self, spool: Spool) -> None:
+        """A folder found below a job root must be a worktree of a repository of the allowlist. One
+        named by the owner is taken as named; its repository is checked by the run itself.
+
+        Raises:
+            Unavailable: It is not.
+        """
+        if spool.steps and worktree_owner(spool.worktree) not in self.cfg.repos:
+            raise Unavailable("the repository of this worktree is not in the list of the config")
+
     def tick(self) -> None:
         """Look at every worktree once: close leftovers of a dead daemon, start new requests."""
         self.threads = {key: t for key, t in self.threads.items() if t.is_alive()}
@@ -2743,17 +3017,16 @@ class Daemon:
             # The daemon lives longer than any run: it is what notices a dead timer.
             alert_reaper_silent(self.cfg)
             self.silence_told = day
-        for worktree in self.worktrees():
-            spool = Spool(worktree)
+        for spool in self.spools():
             if self.first_tick:
                 for request_id in spool.unanswered():
                     self._result(spool, request_id, RunResult(run_id="", exit_code=EXIT_UNAVAILABLE,
                                                               result="unavailable", reason="the daemon restarted"))
             for request_id, raw in spool.take_requests():
-                self._accept(worktree, spool, request_id, raw)
+                self._accept(spool, request_id, raw)
         self.first_tick = False
 
-    def _accept(self, worktree: Path, spool: Spool, request_id: str, raw: bytes) -> None:
+    def _accept(self, spool: Spool, request_id: str, raw: bytes) -> None:
         def refuse(reason: str) -> None:
             self._result(spool, request_id, RunResult(run_id="", exit_code=EXIT_UNAVAILABLE,
                                                       result="unavailable", reason=reason))
@@ -2763,7 +3036,11 @@ class Daemon:
         request = parse_request(raw)
         if request is None:
             return refuse("bad request: only a check name, the dirty flag and the commit id are accepted")
-        now, key = self.cfg.now(), str(worktree)
+        try:
+            self._vouch(spool)
+        except Unavailable as error:
+            return refuse(str(error))
+        now, key = self.cfg.now(), str(spool.worktree)
         recent = [t for t in self.accepted.get(key, []) if now - t < 3600]
         if any(k[0] == key for k in self.threads):
             return refuse("one run per worktree at a time")
@@ -2772,13 +3049,15 @@ class Daemon:
         if not spool.write(request_id, "status.json", json.dumps({"state": "queued", "ts": int(now)}).encode()):
             return None
         self.accepted[key] = [*recent, now]
-        thread = threading.Thread(target=self._work, args=(worktree, spool, request_id, *request), daemon=True)
+        thread = threading.Thread(target=self._work, args=(spool, request_id, *request), daemon=True)
         self.threads[(key, request_id)] = thread
         thread.start()
         return None
 
-    def _work(self, worktree: Path, spool: Spool, request_id: str, check: str, dirty: bool, commit: str) -> None:
+    def _work(self, spool: Spool, request_id: str, check: str, dirty: bool, commit: str) -> None:
+        worktree = spool.worktree
         try:
+            self._vouch(spool)  # again: the folder belongs to the job, and time has passed
             # The commit is still resolved here, on the host; the request only says which one
             # the job meant, so a HEAD that moved meanwhile is never answered for.
             head = _git(worktree, "rev-parse", "--verify", "HEAD")
@@ -2811,7 +3090,8 @@ class Daemon:
 
     def serve(self) -> None:
         """Run until killed. A killed daemon stops moving leases, so the reaper deletes its servers."""
-        log.info("daemon started, %s job worktrees in view", len(self.worktrees()))
+        log.info("daemon started, %s job worktrees and %s job roots in view", len(self.worktrees()),
+                 len(self.cfg.job_roots))
         while True:
             try:
                 self.tick()
@@ -2832,7 +3112,7 @@ def show(cfg: Config) -> int:
     try:
         ledger = read_ledger(cfg)
     except _LEDGER_ERRORS:
-        log.error("the ledger file is broken: the next reaper tick rebuilds it from the journal of orders")
+        log.error("the ledger file is broken or missing: the next reaper tick rebuilds it from the journal of orders")
         ledger = Ledger()
     now = cfg.now()
     reasons = {r["name"]: r.get("reason") for r in read_journal(cfg) if r["event"] == "post"}
@@ -2856,8 +3136,11 @@ def show(cfg: Config) -> int:
     try:
         provider = Provider(cfg)
         servers = provider.list_servers()
+        ordered = ordered_names(cfg, ledger)
         for listed in servers:
             mark = "" if listed["name"] in ledger.servers else " NOT IN THE LEDGER (never deleted by buildbox)"
+            if is_neighbour(cfg, listed["name"], ordered):
+                mark = " of another host (neighbour_prefixes): not counted, never deleted"
             log.info("provider: %s %s %s%s", listed["name"], listed["state"], listed["ip"], mark)
             if listed["created"] is None:
                 log.warning("provider: %s has no readable creation time (field `%s`): a server like this is "
@@ -2875,6 +3158,8 @@ def show(cfg: Config) -> int:
         log.error("the reaper (buildbox-reap: systemd timer or launchd job) is silent: no server is ordered until it ticks again")
     else:
         log.info("reaper last ran %d min ago", round((now - float(mark_file.read_text())) / 60))
+    if problem := browser_cache_problem(cfg.playwright_cache):
+        log.warning("tests that need a browser will fail on a server: %s", problem)
     alerts = cfg.state_dir / "alerts.jsonl"
     if alerts.exists():
         for line in alerts.read_text().splitlines()[-5:]:
@@ -2959,7 +3244,11 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--check", required=True)
     check.add_argument("--max-age-hours", type=float, default=STAMP_MAX_AGE_SECONDS / 3600)
     args = parser.parse_args(argv)
-    cfg = load_config(args.config)
+    try:
+        cfg = load_config(args.config)
+    except ValueError as error:
+        log.error("%s is refused, nothing was done: %s", args.config, error)
+        return 2
     if args.command == "run":
         if not args.affected_green.strip():
             log.warning("warning: no --affected-green note: the affected tests should be green "

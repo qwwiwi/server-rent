@@ -2,6 +2,9 @@
 # The limits (2 servers, 16 cores, 32 GB, 10 minutes idle, 6 hours, 12 hours a day, 70 % load and
 # 3 runs a server, a second server only for a wait over 10 minutes) are not here on purpose: they
 # are constants at the top of scripts/buildbox.py.
+# Unknown keys are refused, and so are misplaced ones: settings without a table of their own go above
+# the first line in square brackets, in TOML everything below belongs to that table.
+# Change this file only when `show` lists no server, with the daemon stopped.
 
 # File with one line `SERVERSPACE_API_KEY=...` (mode 600). This is the default:
 # key_file = "~/.config/buildbox/provider.env"
@@ -13,6 +16,15 @@ ssh_key_name = "rent-buildbox"
 
 # Provider location. The default, ds1, is in Moscow; box/setup.sh uses an Ubuntu mirror near it.
 location = "ds1"
+
+# Start of the name of every server this host orders. Several hosts may share one provider account:
+# give each its own prefix (small letters, digits, dashes, a dash at the end), and best not one that
+# begins with the other's. Limits are per host: two hosts can hold two servers each.
+name_prefix = "rent-build-"
+
+# Prefixes of the other hosts on the same account. Servers named so are not counted, not reported
+# and, like every server outside our ledger, never deleted.
+neighbour_prefixes = []
 
 # Price of one server hour, for the daily cost line. Put your own: about 35 RUB was measured once
 # for 16 cores and 64 GB (docs/measurements.md).
@@ -30,15 +42,25 @@ min_balance = 33000
 # no order is ever accepted (you get an alert, the server is not touched).
 created_field = "created"
 
-# Browser cache sent to a new server for Playwright tests. It must hold Linux browsers: a cache
-# made on macOS is useless on the server.
+# Browser cache sent to a new server for Playwright tests. It must hold Linux x86-64 browsers; another
+# cache is not sent, and `show` says why. On macOS fill one with scripts/linux_browsers.py and put
+# "~/.cache/ms-playwright-linux" here.
 playwright_cache = "~/.cache/ms-playwright"
 
 # The daemon serves the worktrees named in these files, each {"path": "/path/of/a/worktree"}.
 # Keep them where agents cannot write.
 jobs_glob = "~/.config/buildbox/worktrees/*.json"
 
-# Which repository may run which check. The key is the main repository; its worktrees inherit it.
+# Job runners make a new worktree for every job. Instead of a file each, name the folder they are
+# made in and the way down to a worktree: plain names, `*` stands for any one name. A folder found
+# there is served only when it is a `git worktree add` of a repository listed below; clones, copies,
+# symbolic links and other repositories get exit 75.
+# [[job_roots]]
+# path = "/path/to/agent-jobs"
+# pattern = "jobs/*/work"
+
+# Which repository may run which check. The key is the main repository (the first line of
+# `git worktree list`); its worktrees inherit it.
 [repos."/path/to/my-app"]
 project = "my-app"
 checks = ["frontend-full"]
@@ -46,3 +68,7 @@ checks = ["frontend-full"]
 [repos."/path/to/my-api"]
 project = "my-api"
 checks = ["backend-full"]
+
+[repos."/path/to/my-python-app"]
+project = "my-python-app"
+checks = ["python-full"]
