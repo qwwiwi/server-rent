@@ -33,6 +33,7 @@ class FakeProvider:
         balance: project balance returned by GET /project.
         redirect_to: when set, every request is answered with a 307 to this base URL.
         created_field: name of the creation-time field of a listed server ("" leaves it out).
+        key_name: name of the one ssh key that is registered.
         seen_keys: value of the X-API-KEY header of every request that arrived.
         now: clock that stamps the creation time of a server.
     """
@@ -44,6 +45,7 @@ class FakeProvider:
     balance: float = 100_000.0
     redirect_to: str = ""
     created_field: str = "created"
+    key_name: str = "rent-buildbox"
     seen_keys: list[str] = field(default_factory=list)
     now: Callable[[], float] = time.time
     servers: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -125,7 +127,7 @@ class FakeProvider:
             if method == "GET" and path == "/project":
                 return 200, {"project": {"id": 1, "balance": self.balance}}
             if method == "GET" and path == "/ssh-keys":
-                return 200, {"ssh_keys": [{"id": 77, "name": "rent-buildbox"}]}
+                return 200, {"ssh_keys": [{"id": 77, "name": self.key_name}]}
             if method == "DELETE" and path.startswith("/servers/"):
                 server_id = path.rsplit("/", 1)[1]
                 if server_id not in self.servers:

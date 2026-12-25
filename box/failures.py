@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""What the test runs of a check came to, by the records their runners wrote (run-record.cjs).
+"""What the test runs of a check came to, by the records their runners wrote (run-record.cjs,
+pyrecord/buildbox_record.py).
 
 Nothing here reads test output: tests can print anything, and a script can swallow the exit
 code of a runner. A record is a folder with one JSON-lines file per runner process.
@@ -29,6 +30,9 @@ class Record:
         cut: A run was cut short (bail, maxFailures, interrupt) or left planned files unrun.
         red: A run did not end green.
         broken: The folder is missing: nothing can be said about the runs.
+        planned: Tests that were to run.
+        passed: Tests that passed (pytest only).
+        skipped: Tests that were skipped (pytest only).
     """
 
     runs: int = 0
@@ -39,6 +43,9 @@ class Record:
     cut: bool = False
     red: bool = False
     broken: bool = False
+    planned: int = 0
+    passed: int = 0
+    skipped: int = 0
 
     @property
     def finished(self) -> bool:
@@ -89,10 +96,13 @@ def read(folder: Path) -> Record:
                     if event.get("event") != "end":
                         continue
                     files = [str(name) for name in event["files"]]
+                    counts = [int(event.get(name, 0)) for name in ("planned", "passed", "skipped")]
                     record.errors += int(event["errors"])
                     record.cut |= bool(event["cut"]) or int(event["ran"]) < int(event["planned"])
                     record.red |= not event["ok"]
                     record.failed_files += [name for name in files if name not in record.failed_files]
+                    record.planned, record.passed, record.skipped = (
+                        old + new for old, new in zip((record.planned, record.passed, record.skipped), counts))
                     ended = True
                 except (KeyError, TypeError, ValueError):
                     continue
@@ -111,15 +121,20 @@ def stopped_line(failed: int) -> str:
     return f"==> box: stopped after {failed} failures"
 
 
+def verdict(record: Record, code: int) -> tuple[int, str]:
+    """The exit code a check counts as, and the line that says why the record made it red ("")."""
+    if record.failed >= limit():
+        return 1, stopped_line(limit())
+    if why := record.problem():
+        return code or 1, f"==> box: red by the test runner's record: {why}"
+    return code, ""
+
+
 def main() -> int:
     """The exit code the check counts as."""
-    record, code = read(Path(sys.argv[1])), int(sys.argv[2])
-    if record.failed >= limit():
-        print(stopped_line(limit()))
-        return 1
-    if why := record.problem():
-        print(f"==> box: red by the test runner's record: {why}")
-        return code or 1
+    code, line = verdict(read(Path(sys.argv[1])), int(sys.argv[2]))
+    if line:
+        print(line)
     return code
 
 

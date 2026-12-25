@@ -1,0 +1,5 @@
+{
+  "sync_command": "uv sync --locked",
+  "extra_name": "",
+  "extra_command": ""
+}

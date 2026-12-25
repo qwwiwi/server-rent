@@ -276,6 +276,37 @@ class RecoveryTest(ReviewHarness):
         self.assertEqual([s.name for s in buildbox.existing(ledger)], [name])
         self.assertIsNone(ledger.servers[name].server_id)
 
+    def test_a_missing_ledger_with_an_open_order_is_rebuilt_like_a_broken_one(self) -> None:
+        """The file is gone, orders.jsonl is not: nothing is ordered, then our server is taken back
+        into the ledger and deleted when its lease ends."""
+        self.box_answers()
+        self.assertEqual(self.run_check().exit_code, 0)
+        entry, = self.ledger().servers.values()
+        (self.cfg.state_dir / "ledger.json").unlink()
+        self.assertEqual(self.run_check().exit_code, buildbox.EXIT_UNAVAILABLE)
+        self.assertEqual(self.provider.count("POST", "/servers"), 1, "a second order on top of a forgotten server")
+        self.assertEqual(buildbox.reap(self.cfg), 0)
+        rebuilt, = self.ledger().servers.values()
+        self.assertEqual((rebuilt.name, rebuilt.server_id, rebuilt.state), (entry.name, entry.server_id, "LEGACY"))
+        told, = [a["text"] for a in self.alerts() if a["key"].startswith("ledger-rebuilt")]
+        self.assertIn("пропал", told)
+        self.clock.advance(buildbox.REBUILT_LEASE_SECONDS + 1)
+        self.ticks(3)
+        self.assertEqual(self.provider.names(), [])
+        self.assertEqual(self.ledger().servers, {})
+
+    def test_a_missing_ledger_without_an_open_order_is_an_empty_one(self) -> None:
+        """A first start, and a state folder whose servers are all closed."""
+        self.assertEqual(self.ledger().servers, {})
+        self.box_answers()
+        self.run_check()
+        self.clock.advance(buildbox.IDLE_SECONDS + 1)
+        self.ticks(3)
+        (self.cfg.state_dir / "ledger.json").unlink()
+        self.assertEqual(buildbox.reap(self.cfg), 0)
+        self.assertEqual(self.ledger().servers, {})
+        self.assertEqual([a for a in self.alerts() if a["key"].startswith("ledger-rebuilt")], [])
+
     def test_a_closed_server_does_not_come_back_from_the_journal(self) -> None:
         """Deleted and confirmed gone: the journal says closed, a rebuild does not reserve its slot."""
         self.box_answers()

@@ -48,7 +48,49 @@ class CliTest(Harness):
         """config.example.toml is valid TOML; its placeholders open no real path."""
         cfg = buildbox.load_config(ROOT / "config.example.toml")
         self.assertFalse(cfg.ssh_key.exists())
-        self.assertEqual(sorted(rule.project for rule in cfg.repos.values()), ["my-api", "my-app"])
+        self.assertEqual(sorted(rule.project for rule in cfg.repos.values()), ["my-api", "my-app", "my-python-app"])
+
+    def test_unknown_and_misplaced_keys_are_refused_with_their_place(self) -> None:
+        """A setting that is read by nobody is an error, not silence: with `name_prefix` lost the
+        servers of the other host would be reported as ours."""
+        repo = '[repos."/path/to/app"]\nproject = "app"\nchecks = ["frontend-full"]\n'
+        root = '[[job_roots]]\npath = "/path/to/jobs"\npattern = "jobs/*/work"\n'
+        for text, words in (
+            ('name_prefixes = "mac-build-"\n', ("name_prefixes", "unknown")),
+            (f'{repo}name_prefix = "mac-build-"\n', ("name_prefix", '[repos."/path/to/app"]', "top level")),
+            (f'{root}neighbour_prefixes = ["rent-build-"]\n', ("neighbour_prefixes", "[[job_roots]]", "top level")),
+            (f'{repo}color = "red"\n', ("color", '[repos."/path/to/app"]', "unknown")),
+            (f'{root}depth = 2\n', ("depth", "[[job_roots]]", "unknown")),
+            (f'{root}checks = ["frontend-full"]\n', ("checks", "[[job_roots]]", '[repos."/path')),
+            ('project = "app"\n', ("project", "top level", '[repos."/path')),
+            ('pattern = "jobs/*/work"\n', ("pattern", "top level", "[[job_roots]]")),
+            ('[repos]\nproject = "app"\n', ("project", '[repos."/path')),
+            ('[repos.my.app]\nproject = "app"\nchecks = []\n', ("app", '[repos."my"]', "unknown")),
+            ('repos = "app"\n', ("repos", '[repos."/path')),
+            ('[job_roots]\npath = "/path/to/jobs"\npattern = "jobs/*/work"\n', ("job_roots", "[[job_roots]]")),
+            ('[limits]\nservers = 3\n', ("limits", "unknown")),
+        ):
+            with self.subTest(text=text):
+                self.config.write_text(text)
+                with self.assertRaises(ValueError) as refused:
+                    buildbox.load_config(self.config)
+                for word in words:
+                    self.assertIn(word, str(refused.exception))
+        self.config.write_text(f'{repo}name_prefix = "mac-build-"\n')
+        with self.assertLogs(buildbox.log, "ERROR") as logs:
+            self.assertEqual(self.main("show")[0], 2, "one line for a human, no traceback")
+        self.assertIn("name_prefix", logs.output[0])
+        self.assertEqual(self.provider.requests, [])
+
+    def test_every_setting_is_accepted_in_its_place(self) -> None:
+        values = {"playwright_cache": '"/p"', "box_dir": '"/b"', "ssh_key_name": '"n"',
+                  "location": '"ds1"', "jobs_glob": '"/j/*.json"', "created_field": '"created"', "kzt_per_rub": "5",
+                  "name_prefix": '"mac-build-"', "neighbour_prefixes": '["rent-build-"]'}
+        lines = "".join(f"{key} = {value}\n" for key, value in values.items())
+        self.config.write_text(lines + self.config.read_text()
+                               + '[[job_roots]]\npath = "/path/to/jobs"\npattern = "jobs/*/work"\n')
+        cfg = buildbox.load_config(self.config)
+        self.assertEqual((cfg.name_prefix, len(cfg.job_roots), len(cfg.repos)), ("mac-build-", 1, 1))
 
     def test_a_missing_config_allows_no_repository(self) -> None:
         """Without a config file no repository is allowed and no ssh key is set, so nothing can run."""
