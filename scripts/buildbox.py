@@ -905,6 +905,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def refusal_words(error: urllib.error.HTTPError, key: str) -> str:
+    """What the provider says about its refusal: the messages of `errors` only, one short line.
+
+    The rest of the answer is never quoted, and neither is the key, should a message repeat it.
+    """
+    try:
+        with error:
+            found = json.loads(error.read(64 * 1024))["errors"]
+        words = "; ".join(str(item["message"]) for item in found if item.get("message"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
+        return ""
+    return " ".join(words.replace(key, "***").split())[:200]
+
+
 class Provider:
     """The few provider calls we need. Raw answers are never logged: they carry passwords.
 
@@ -926,6 +940,7 @@ class Provider:
             key = self._key()
         except OSError as error:
             raise ProviderError(f"cannot read the key file: {type(error).__name__}", refused=True) from None
+        method = method or ("GET" if data is None else "POST")
         request = urllib.request.Request(
             self.cfg.api_url + path,
             data=json.dumps(data).encode() if data is not None else None,
@@ -936,15 +951,15 @@ class Provider:
             with _OPENER.open(request, timeout=40) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
-            error.close()
-            raise ProviderError(f"{method or 'GET'} {path}: HTTP {error.code}",
+            why = refusal_words(error, key)
+            raise ProviderError(f"{method} {path}: HTTP {error.code}{why and ' – ' + why}",
                                 refused=error.code in REFUSAL_CODES, status=error.code) from None
         except (OSError, ValueError, http.client.HTTPException) as error:
-            raise ProviderError(f"{method or 'GET'} {path}: {type(error).__name__}", refused=False) from None
+            raise ProviderError(f"{method} {path}: {type(error).__name__}", refused=False) from None
         try:
             answer = json.loads(raw) if raw else {}
         except ValueError:
-            raise ProviderError(f"{method or 'GET'} {path}: answer is not JSON", refused=False) from None
+            raise ProviderError(f"{method} {path}: answer is not JSON", refused=False) from None
         return answer if isinstance(answer, dict) else {}
 
     def list_servers(self) -> list[dict[str, Any]]:
