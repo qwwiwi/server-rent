@@ -59,6 +59,28 @@ class RedirectTest(ReviewHarness):
         self.assertEqual(other.requests, [])
 
 
+class RefusalWordsTest(ReviewHarness):
+    """A refused order says what was refused and why, and nothing else of the answer."""
+
+    def refuse(self, answer: object) -> str:
+        """The text of the error when an order gets this answer with status 400."""
+        self.provider.handle = lambda *_: (400, answer)
+        with self.assertRaises(buildbox.ProviderError) as caught:
+            buildbox.Provider(self.cfg).create_server("mac-build-1", 1)
+        self.assertTrue(caught.exception.refused)
+        return str(caught.exception)
+
+    def test_the_reason_is_named_without_the_rest_of_the_answer(self) -> None:
+        key = buildbox.Provider(self.cfg)._key()
+        said = self.refuse({"errors": [{"code": 7, "message": f"Limit of\nservers {key}"}], "password": "hidden-pw"})
+        self.assertEqual(said, "POST /servers: HTTP 400 – Limit of servers ***")
+
+    def test_an_answer_of_another_shape_leaves_the_status(self) -> None:
+        for answer in ({}, [], {"errors": "text"}, {"errors": [1]}, {"errors": None}, {"errors": [{}]}):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.refuse(answer), "POST /servers: HTTP 400")
+
+
 class OwnershipTest(ReviewHarness):
     """A server is deleted only when its name AND its provider id are the ones of the ledger."""
 
