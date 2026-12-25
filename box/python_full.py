@@ -127,7 +127,9 @@ class Check:
             f"--auth-host=scram-sha-256 --pwfile={password_file} > /dev/null",
             f"printf '%s\\n' \"listen_addresses = '127.0.0.1'\" 'port = {port}' \"unix_socket_directories = '{data}'\" "
             f"'max_connections = 300' 'shared_buffers = 512MB' 'fsync = off' 'synchronous_commit = off' "
-            f"'full_page_writes = off' >> {data}/data/postgresql.conf",
+            # Many test files side by side, each with databases of its own, run out of the default 64 locks. JIT is on
+            # in the packages of Ubuntu and spends seconds on compiling a wide query over a few test rows.
+            f"'full_page_writes = off' 'max_locks_per_transaction = 1024' 'jit = off' >> {data}/data/postgresql.conf",
             f"{{ {PG_BIN}/pg_ctl -D {data}/data -l {data}/server.log -w -t 60 start > /dev/null || "
             f"{{ tail -n 20 {data}/server.log; false; }}; }}",
             f"{PG_BIN}/createdb -h {data} -p {port} -U postgres test",
