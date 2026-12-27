@@ -1,8 +1,13 @@
 {
   "sync_command": "cd service && uv venv --quiet .venv && uv pip install --quiet --python .venv/bin/python --require-hashes -r requirements-dev.txt",
   "part_size": 12,
-  "skip_files": {
-    "tests/test_upgrade.py": "it needs the git history of released versions and the server gets one commit without it: run it on your computer"
+  "skip": {
+    "tests/test_upgrade.py": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_install.py::test_way_back_with_a_pair_of_a_rented_server": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_pay_fixes.py::test_version_nine_works_with_the_database_of_this_one": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_pay_round2.py::test_preparation_of_the_version_before_orders_nothing": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_pay_round2.py::test_version_nine_opens_the_tables_of_this_one": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_rollback_check.py::test_question_about_the_way_back_does_not_change_the_database": "it needs the git history of released versions and the server gets one commit without it: run it on your computer"
   },
   "checks": [
     {"name": "ruff check", "command": "cd service && .venv/bin/python -m ruff check --no-cache ratsia tests"},

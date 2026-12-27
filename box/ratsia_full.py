@@ -4,7 +4,7 @@
 Order of work, as the owner of «Ратсия» runs it on a computer (ratsia-full.json):
   1. `sync_command`: a virtual environment with Python 3.12 and exactly requirements-dev.txt;
   2. the tests of service/tests in parts of `part_size`, as many parts at once as the server has
-     cores, the files of `skip_files` left out and named in the report;
+     cores, the files and tests of `skip` left out and named in the report;
   3. every red part once more, alone;
   4. `checks`: ruff, mypy, node;
   5. the walks (service/tests/e2e/walk.mjs), `walks_at_once` at a time, then every red one alone.
@@ -56,7 +56,7 @@ class Plan:
     Attributes:
         sync_command: Installs the dependencies into service/.venv.
         part_size: Tests in one part.
-        skip_files: (test file below service/, why it cannot run here) pairs.
+        skip: (test file or test below service/, why it cannot run here) pairs.
         checks: (name, shell command) pairs run after the tests.
         walks: Names for `walk.mjs --only`.
         walks_at_once: Walks that run side by side.
@@ -64,7 +64,7 @@ class Plan:
 
     sync_command: str
     part_size: int
-    skip_files: tuple[tuple[str, str], ...]
+    skip: tuple[tuple[str, str], ...]
     checks: tuple[tuple[str, str], ...]
     walks: tuple[str, ...]
     walks_at_once: int
@@ -75,7 +75,7 @@ def load_plan(config: Path) -> Plan:
     data = json.loads(config.read_text())
     return Plan(
         sync_command=str(data["sync_command"]), part_size=int(data["part_size"]),
-        skip_files=tuple((str(name), str(why)) for name, why in data["skip_files"].items()),
+        skip=tuple((str(name), str(why)) for name, why in data["skip"].items()),
         checks=tuple((str(c["name"]), str(c["command"])) for c in data["checks"]),
         walks=tuple(str(name) for name in data["walks"]), walks_at_once=int(data["walks_at_once"]),
     )
@@ -150,19 +150,21 @@ class Check:
 
     def collect(self, plan: Plan) -> list[str]:
         """The names of the tests to run; [] when they cannot be told (the check is then red)."""
-        skipped = dict(plan.skip_files)
+        skipped = dict(plan.skip)
         present = sorted(str(path.relative_to(self.tree / "service"))
                          for path in (self.tree / "service" / "tests").glob("test_*.py"))
         files = [name for name in present if name not in skipped]
-        for name in present:
-            if name in skipped:
-                log.info("==> box: NOT RUN here: %s – %s", name, skipped[name])
+        for name, why in plan.skip:  # only what this commit has
+            if name.partition("::")[0] in present:
+                log.info("==> box: NOT RUN here: %s – %s", name, why)
         # One «file::test» line per test, whatever the repository puts into addopts about -q and -v.
         code, text = self.shell("collect", (
             "cd service && .venv/bin/python -m pytest --collect-only --verbosity=-1 -p no:cacheprovider "
             '"$@"'), *files)
         # Ids are the unindented «file::test» lines; warnings below them are indented or have no «::».
-        ids = [line for line in text.splitlines() if line.startswith("tests/") and "::" in line]
+        # A single test of `skip` goes with all its parameters.
+        ids = [line for line in text.splitlines()
+               if line.startswith("tests/") and "::" in line and line.partition("[")[0] not in skipped]
         if code or not ids or not files:
             self.say(f"tests could not be collected (rc={code}, {len(ids)} tests)")
             self.quote(text)

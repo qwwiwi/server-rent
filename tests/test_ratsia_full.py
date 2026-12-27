@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -204,6 +205,24 @@ class StepsTest(RatsiaFull):
         self.assertNotIn("tests/test_upgrade.py", self.lines("collected")[0])
         self.assertIn("tests/test_a.py", self.lines("collected")[0])
         self.assertRegex(done.stdout, r"(?m)^==> box: NOT RUN here: tests/test_upgrade\.py – .*history")
+
+    def test_single_tests_that_need_history_are_left_out_and_named(self) -> None:
+        """Files of «Ратсия» that borrow the helper of test_upgrade.py for one of their tests."""
+        history = [
+            "tests/test_install.py::test_way_back_with_a_pair_of_a_rented_server[before0]",
+            "tests/test_pay_fixes.py::test_version_nine_works_with_the_database_of_this_one",
+            "tests/test_pay_round2.py::test_preparation_of_the_version_before_orders_nothing",
+            "tests/test_pay_round2.py::test_version_nine_opens_the_tables_of_this_one",
+            "tests/test_rollback_check.py::test_question_about_the_way_back_does_not_change_the_database[nine-9]",
+        ]
+        kept = ["tests/test_pay_round2.py::test_version_nine_opens_the_tables_of_this_one_too",
+                "tests/test_rollback_check.py::test_rollback_is_safe"]
+        files = {f"service/{name.partition('::')[0]}": "" for name in history}
+        done = self.run_check({"ids": history + kept}, files=files)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual([part["ids"] for part in self.parts()], [kept])
+        for name in history:
+            self.assertRegex(done.stdout, rf"(?m)^==> box: NOT RUN here: {re.escape(name.split('[')[0])} – .*history")
 
     def test_without_the_tools_or_a_browser_the_check_is_not_configured(self) -> None:
         for case in ({"ready": False}, {"browsers": ()}):
