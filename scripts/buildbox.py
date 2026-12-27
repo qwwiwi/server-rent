@@ -162,6 +162,10 @@ CHECKS: dict[str, Check] = {
     # Every run starts a database of its own (box/python_full.py), so two fit on one server.
     "python-full": Check("python-full", cores=8, timeout_seconds=60 * 60, mem_mb=8 * 1024,
                          usual_seconds=15 * 60),
+    # The tests of «Ратсия» turn red by time on a loaded computer: its parts take every core of a
+    # server (box/ratsia_full.py), so it runs once per server. Never measured.
+    "ratsia-full": Check("ratsia-full", cores=SERVER_CPU, timeout_seconds=60 * 60, parts=SERVER_CPU,
+                         mem_mb=12 * 1024, usual_seconds=15 * 60, one_per_server=True),
 }
 
 
@@ -1594,7 +1598,8 @@ def provision(cfg: Config, server: Server) -> str:
             ("rm -rf /opt/buildbox && mkdir -p /opt/buildbox && tar -xf - -C /opt/buildbox --no-same-owner "
              "&& chown -R root:root /opt/buildbox && chmod -R go-w /opt/buildbox "
              f"&& echo {digest} > /opt/buildbox.payload && chmod 644 /opt/buildbox.payload", box_tar),
-            ("bash /opt/buildbox/setup.sh && bash /opt/buildbox/setup-be.sh && bash /opt/buildbox/setup-py.sh", None),
+            ("bash /opt/buildbox/setup.sh && bash /opt/buildbox/setup-be.sh && bash /opt/buildbox/setup-py.sh "
+             "&& bash /opt/buildbox/setup-ratsia.sh", None),
         ]
         problem = browser_cache_problem(cfg.playwright_cache)
         if cfg.playwright_cache and not problem:
@@ -2170,7 +2175,7 @@ def _run(cfg: Config, repo: Path, commit: str, check_name: str, dirty: bool, res
         _interrupted(result, 125, "check completion record missing or invalid")
         return
     if code == EXIT_NOT_CONFIGURED:
-        raise Unavailable("the check is not configured on the server (see box/backend-full.json, box/setup-py.sh and the log)")
+        raise Unavailable("the check is not configured on the server (see box/backend-full.json, box/setup-py.sh, box/setup-ratsia.sh and the log)")
     if not dirty and tree is None:
         raise Unavailable("the server reported another tree than the one sent")
     result.completion = (result.run_id, full, code)

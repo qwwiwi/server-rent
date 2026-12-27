@@ -72,3 +72,8 @@ checks = ["backend-full"]
 [repos."/path/to/my-python-app"]
 project = "my-python-app"
 checks = ["python-full"]
+
+# `ratsia-full` is made for one project, «Ratsia» (see box/ratsia-full.json):
+# [repos."/path/to/ratsia"]
+# project = "ratsia"
+# checks = ["ratsia-full"]

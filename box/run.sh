@@ -12,7 +12,7 @@ set -euo pipefail
 run=${1:-} check=${2:-} limit=${3:-} payload=${4:-}
 [[ $run =~ ^[0-9]{6}-[0-9]{6}-[0-9a-f]{6}$ ]] || { echo "run.sh: bad run id"; exit 64; }
 case $check in
-  frontend-full|backend-full|python-full) ;;
+  frontend-full|backend-full|python-full|ratsia-full) ;;
   *) echo "run.sh: unknown check"; exit 64 ;;
 esac
 [[ $limit =~ ^[0-9]{1,5}$ ]] || { echo "run.sh: bad timeout"; exit 64; }
