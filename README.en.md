@@ -38,6 +38,7 @@ You need Linux or macOS, Python 3.11+, git, ssh and a [Serverspace](https://serv
 ## Limitations
 
 - Node.js projects with vitest or Playwright, Python projects with uv and pytest (`python-full`: Python 3.13, a PostgreSQL 16 per run). `backend-full` is an example for Prisma, PostgreSQL, Redis, vitest and Next.js; edit `box/backend-full.json`.
+- `ratsia-full` is the full check of one project («Ratsia»: a Python service and browser walks in Node.js), see `box/ratsia-full.json`.
 - One provider, Serverspace. There is no ready adapter for others: rewrite the class `Provider` and `order_body` in `scripts/buildbox.py`.
 - Only the reaper on your host deletes servers. If the host is off, the server keeps costing money.
 - The server runs unreviewed code and can reach the internet. Never run anything that comes back from it.

@@ -1,0 +1,21 @@
+{
+  "sync_command": "cd service && uv venv --quiet .venv && uv pip install --quiet --python .venv/bin/python --require-hashes -r requirements-dev.txt",
+  "part_size": 12,
+  "skip": {
+    "tests/test_upgrade.py": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_install.py::test_way_back_with_a_pair_of_a_rented_server": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_pay_fixes.py::test_version_nine_works_with_the_database_of_this_one": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_pay_round2.py::test_preparation_of_the_version_before_orders_nothing": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_pay_round2.py::test_version_nine_opens_the_tables_of_this_one": "it needs the git history of released versions and the server gets one commit without it: run it on your computer",
+    "tests/test_rollback_check.py::test_question_about_the_way_back_does_not_change_the_database": "it needs the git history of released versions and the server gets one commit without it: run it on your computer"
+  },
+  "checks": [
+    {"name": "ruff check", "command": "cd service && .venv/bin/python -m ruff check --no-cache ratsia tests"},
+    {"name": "ruff format", "command": "cd service && .venv/bin/python -m ruff format --no-cache --check ratsia tests"},
+    {"name": "mypy", "command": "cd service && .venv/bin/python -m mypy --cache-dir \"$TMPDIR/mypy\""},
+    {"name": "node syntax", "command": "cd service && bad=0; for f in web/static/*.js; do if grep -qE '^(import|export) ' \"$f\"; then node --input-type=module --check - < \"$f\" || { echo \"bad $f\"; bad=1; }; else node --check \"$f\" || { echo \"bad $f\"; bad=1; }; fi; done; exit $bad"},
+    {"name": "node tests", "command": "cd service && node --test ../scripts/characters.test.mjs ../scripts/emoji/emoji.test.mjs ../scripts/emoji/upload.test.mjs"}
+  ],
+  "walks": ["phone", "tribute", "computer", "own", "phone-dark", "computer-dark", "agents"],
+  "walks_at_once": 2
+}

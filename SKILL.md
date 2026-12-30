@@ -1,6 +1,6 @@
 ---
 name: server-rent
-description: Run a full check or a build on a shared rented build server (up to two, 16 vCPU and 32 GB each) instead of the local host. Use when a job needs `frontend-full`, `backend-full` or `python-full`, when a full check is slow or waits for the local host, or when a merge gate asks whether a remote pass can be trusted.
+description: Run a full check or a build on a shared rented build server (up to two, 16 vCPU and 32 GB each) instead of the local host. Use when a job needs `frontend-full`, `backend-full`, `python-full` or `ratsia-full`, when a full check is slow or waits for the local host, or when a merge gate asks whether a remote pass can be trusted.
 ---
 
 # Fast building on a rented server
@@ -10,7 +10,7 @@ One tool, `scripts/buildbox.py`, rents the servers, runs checks on them and dele
 ## In a job (Claude Code, Codex or another agent)
 
 ```
-python3 ~/server-rent/tools/remote-check.py frontend-full     # or backend-full, python-full
+python3 ~/server-rent/tools/remote-check.py frontend-full     # or backend-full, python-full, ratsia-full
 ```
 
 - The remote result uses the check's exit code from a root-owned completion record bound to the run ID and commit. A stop, timeout, OOM kill, or missing or mismatched completion record returns a nonzero code and is logged as `interrupted`. The client prints the log tail and saves the full log in `.buildbox/res/<id>/log.txt`.
@@ -66,9 +66,13 @@ python3 scripts/buildbox.py clear NAME      # forget an order that got no answer
 | `backend-full` | The steps of `box/backend-full.json` (`npm ci`, `npm run lint`, `npm run typecheck`), then the vitest suite (`npm test`) in 10 parts at once, each with its own database (filled by `prepare_command`) and Redis; failed files once more alone; `speed_tests` last, alone; then `npm run build` (`box/build.sh`, placeholder configuration) | 8 |
 | `python-full` | A PostgreSQL 16 of this run alone, `uv sync --locked` with Python 3.13, `scripts/check.sh` of the repository (it has to run pytest), then `extra_command` of `box/python-full.json` when there is one | 8 |
 
+| `ratsia-full` | The full check of the project «Ratsia» (`box/ratsia-full.json`): a venv with Python 3.12 from `service/requirements-dev.txt`, `service/tests` in parts of 12 tests with as many parts at once as the server has cores, `ruff check`, `ruff format --check`, `mypy`, `node --check` of the pages' scripts, `node --test`, then the walks of `service/tests/e2e/walk.mjs` two at a time. One per server | 16 |
+
+`ratsia-full`: a red part or walk runs once more alone and the report shows both runs; green then is `flaky` and passes, red twice fails. A part that did not run to its end stays red. Parts are judged by the record of pytest; a walk and a linter by their exit code. `scripts/check.sh` of that repository is not run, so its `bash -n`, `shellcheck` and `caddy validate` are not part of the check. What `skip` names is not run and the log says `NOT RUN here` for each: `tests/test_upgrade.py` and the single tests of `test_install.py`, `test_pay_fixes.py`, `test_pay_round2.py` and `test_rollback_check.py` that need the git history, while the server gets one commit without it; run them locally before a merge. A new test of this kind is red here until it is added to `skip`. Of the 14 parts of `walk.mjs` the check runs the seven listed in `walks`; `stranger`, `blocked`, `vibration`, `instructions`, `shared`, `former` and `chats` are not run. The walks need a Chromium headless shell in `playwright_cache`; without one, or when `box/setup-ratsia.sh` failed, the answer is 75.
+
 `python-full` sets `TEST_DATABASE_URL` to an empty database `test` on the same server (superuser, random password, deleted with the run) for `scripts/check.sh` and the extra command. Both commands of `box/python-full.json` are yours to edit; the extra one is meant for a slow check that opens a browser. Files it writes (screenshots) stay on the server and are deleted with the run: only the log comes back. A server where uv or Python 3.13 could not be installed answers 75 for this check and still serves the others.
 
-A check with 15 failed tests is stopped and reported red with `stopped after 15 failures`; it never verifies. The number is in `box/max-failures`. `backend-full` counts over all its parts and kills the ones still running (its parts get no `--bail`: a part cut short by the runner could end green after the repeats). `frontend-full` gives Playwright `--max-failures` and vitest `--bail`; `python-full` does the same and sets `--maxfail` of pytest.
+A check with 15 failed tests is stopped and reported red with `stopped after 15 failures`; it never verifies. The number is in `box/max-failures`. `backend-full` counts over all its parts and kills the ones still running (its parts get no `--bail`: a part cut short by the runner could end green after the repeats). `frontend-full` gives Playwright `--max-failures` and vitest `--bail`; `python-full` does the same and sets `--maxfail` of pytest. `ratsia-full` counts over all its test parts and kills the ones still running.
 
 What a test run came to is never read from its output. A Node preload (`box/max-failures.cjs`) adds our reporter (`box/run-record.cjs`) next to the repository's own; it writes into a record folder of the run, and only that record counts. A vitest or Playwright run that failed, was cut short (`--bail`, `--max-failures`, interrupt) or did not finish makes the check red, also when the script swallows the exit code (`|| true`) and also below 15 failures. Why: tests can print anything, and a shell can lose an exit code. A test script that sets its own `NODE_OPTIONS` or calls the runner through its API runs without the limit and without the record: a check with no runner record is red.
 
@@ -98,7 +102,7 @@ A repository may run a check only when `~/.config/buildbox/config.toml` lists it
 - A merge may rely on a remote pass only through `buildbox.py verify` on the exact head. The host signs results after matching the box's completion record to the requested run and commit. `verify` reads the latest signed outcome of that commit and check. A newer completed red run supersedes an older green one.
 - Each run has its own unix user on the server (made per run, removed after); its tree is closed to other runs, the runner scripts and the browser cache belong to root.
 - Money, auth and migration merges: keep a local run or a run on a fresh server. Why: runs still share one kernel, `/tmp`, and the database clusters of the backend parts, which outlive a run and where a run is superuser; and anything running as the same unix user on the main host could forge a record.
-- The default location is ds1 (Moscow). The Playwright CDN did not answer from there, so browsers come from the host cache (`playwright_cache`, Linux x86-64 builds; anything else is not sent and `show` says so). A Mac makes such a cache with `scripts/linux_browsers.py PROJECT...`: the Playwright of each project downloads its browsers for Ubuntu 24.04. Ubuntu packages come from a Russian mirror (`box/setup.sh`); uv and Python 3.13 come from github.com (`box/setup-py.sh`), not tried from ds1 yet.
+- The default location is ds1 (Moscow). The Playwright CDN did not answer from there, so browsers come from the host cache (`playwright_cache`, Linux x86-64 builds; anything else is not sent and `show` says so). A Mac makes such a cache with `scripts/linux_browsers.py PROJECT...`: the Playwright of each project downloads its browsers for Ubuntu 24.04. Ubuntu packages come from a Russian mirror (`box/setup.sh`); uv and Python 3.13 come from github.com (`box/setup-py.sh`), not tried from ds1 yet. `box/setup-ratsia.sh` adds tmux, nftables, Caddy of Ubuntu, Python 3.12 and the Playwright library from npm for `ratsia-full`.
 
 ## Money
 

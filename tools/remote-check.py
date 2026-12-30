@@ -213,7 +213,7 @@ def main() -> int:
     """Send the request, wait, print the log tail, return the exit code."""
     logging.basicConfig(level=logging.INFO, format="remote-check: %(message)s", stream=sys.stderr)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("check", help="check name: frontend-full, backend-full or python-full")
+    parser.add_argument("check", help="check name: frontend-full, backend-full, python-full or ratsia-full")
     parser.add_argument("--dirty", action="store_true", help="also send uncommitted changes of tracked files")
     parser.add_argument("--status-timeout", type=float, default=30.0)
     parser.add_argument("--timeout", type=float, default=2 * 3600.0, help="seconds after which a run is given up (75)")
